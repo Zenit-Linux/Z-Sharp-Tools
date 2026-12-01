@@ -1,0 +1,74 @@
+import Workspace.lint;
+import Workspace.tools;
+import Std.Args;
+import Std.Json;
+import Std.Os;
+import Std.Sh;
+
+##
+ * zlint — analiza statyczna Z# (rdzeń: Workspace.lint). Reguły Z000–Z050, opis w lib/lint.zsharp.
+ *   zlint src tests                   tekstowo: ścieżka:linia:kol: poziom [KOD] opis
+ *   zlint --strict src                ostrzeżenia traktowane jak błędy
+ *   zlint --disable Z010 --disable Z040 src
+ *   zlint --json src                  jedna tablica JSON z diagnozami
+ * Wyciszanie: komentarz `zlint-ignore` (opcjonalnie z kodem, np. `zlint-ignore Z010`) w tej samej lub poprzedniej linii.
+ * Kod wyjścia: 0 — brak błędów, 1 — są błędy (z --strict także ostrzeżenia), 2 — użycie.
+##
+
+func spec() {
+    return [
+        "name" => "zlint", "version" => "0.1.0", "summary" => "Linter Z#.", "positional" => "ŚCIEŻKA...",
+        "options" => [
+            ["long" => "strict", "short" => "s", "flag" => true, "help" => "ostrzeżenia jak błędy"],
+            ["long" => "json", "flag" => true, "help" => "wynik jako JSON"],
+            ["long" => "quiet", "short" => "q", "flag" => true, "help" => "bez poziomu info i podsumowania"],
+            ["long" => "disable", "short" => "x", "value" => "KOD", "multiple" => true, "help" => "wyłącz regułę (np. Z010)"]
+        ]
+    ];
+}
+
+func suppressed($lines, $d) {
+    foreach ([$d["line"], $d["line"] - 1] as $ln) {
+        if ($ln < 1 || $ln > count($lines)) { continue; }
+        $l = $lines[$ln - 1];
+        $i = index_of($l, "zlint-ignore");
+        if ($i < 0) { continue; }
+        $rest = trim(substr($l, $i + 12));
+        if ($rest === "" || !starts_with($rest, "Z") || contains($rest, $d["code"])) { return true; }
+    }
+    return false;
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho("zlint: " . $e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    if ($a["version"]) { echo "zlint 0.1.0"; return 0; }
+    if (count($a["args"]) === 0) { eecho(Args.usage(spec())); return 2; }
+    try { $files = tools.collect($a["args"]); }
+    catch (Exception $e) { eecho("zlint: " . $e->getMessage()); return 2; }
+    $disabled = $a["opts"]["disable"];
+    $errors = 0;
+    $warnings = 0;
+    $all = [];
+    foreach ($files as $f) {
+        $src = $f === "-" ? tools.readStdin() : File.read($f);
+        $lines = split($src, "\n");
+        foreach (lint.check($src) as $d) {
+            if (in_array($d["code"], $disabled) || suppressed($lines, $d)) { continue; }
+            if ($d["severity"] === "info" && $a["opts"]["quiet"]) { continue; }
+            if ($d["severity"] === "error") { $errors++; } else if ($d["severity"] === "warning") { $warnings++; }
+            $d["file"] = $f;
+            $all[] = $d;
+            if (!$a["opts"]["json"]) {
+                echo $f . ":" . $d["line"] . ":" . $d["col"] . ": " . Sh.color($d["severity"] === "error" ? "red" : ($d["severity"] === "warning" ? "yellow" : "gray"), $d["severity"]) . " [" . $d["code"] . "] " . $d["msg"];
+            }
+        }
+    }
+    if ($a["opts"]["json"]) { echo Json.encodePretty($all); }
+    else if (!$a["opts"]["quiet"]) { echo count($files) . " plików: " . $errors . " błędów, " . $warnings . " ostrzeżeń"; }
+    if ($errors > 0) { return 1; }
+    return ($a["opts"]["strict"] && $warnings > 0) ? 1 : 0;
+}
+
+System.exit(main());
