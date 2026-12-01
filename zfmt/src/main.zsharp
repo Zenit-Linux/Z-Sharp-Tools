@@ -1,0 +1,70 @@
+import Workspace.fmt;
+import Workspace.tools;
+import Std.Args;
+import Std.Os;
+import Std.Sh;
+
+##
+ * zfmt — formatter kodu Z# (rdzeń: Workspace.fmt). Idempotentny, działa na tokenach: nie zmienia literałów ani komentarzy.
+ *   zfmt plik.zsharp              wypisz sformatowany plik na stdout
+ *   zfmt -w src tests         zapisz zmiany w plikach (katalogi rekurencyjnie)
+ *   zfmt --check src          nic nie zapisuj; kod wyjścia 1, gdy któryś plik wymaga formatowania (CI)
+ *   zfmt --diff plik.zsharp       pokaż różnice (diff -u)
+ *   zfmt - < we > wy          stdin => stdout
+##
+
+func spec() {
+    return [
+        "name" => "zfmt", "version" => "0.1.0", "summary" => "Formatter kodu Z#.", "positional" => "ŚCIEŻKA...",
+        "options" => [
+            ["long" => "write", "short" => "w", "flag" => true, "help" => "zapisz sformatowane pliki"],
+            ["long" => "check", "short" => "c", "flag" => true, "help" => "tylko sprawdź (kod 1, gdy są różnice)"],
+            ["long" => "diff", "short" => "d", "flag" => true, "help" => "pokaż różnice w formacie unified diff"],
+            ["long" => "indent", "short" => "i", "value" => "N", "default" => 4, "type" => "int", "help" => "szerokość wcięcia"],
+            ["long" => "quiet", "short" => "q", "flag" => true, "help" => "bez komunikatów o plikach"]
+        ]
+    ];
+}
+
+func showDiff($path, $old, $new) {
+    $d = Os.mkdtemp("zfmt-");
+    Os.writeFile($d . "/a", $old);
+    Os.writeFile($d . "/b", $new);
+    $r = Sh.run("diff", ["-u", "--label", $path, "--label", $path . " (zfmt)", $d . "/a", $d . "/b"]);
+    Os.removeAll($d);
+    echo rstripNl($r["stdout"]);
+}
+
+func rstripNl($s) { return Sh.rstrip($s); }
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho("zfmt: " . $e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    if ($a["version"]) { echo "zfmt 0.1.0"; return 0; }
+    if (count($a["args"]) === 0) { eecho(Args.usage(spec())); return 2; }
+    $width = $a["opts"]["indent"];
+    try { $files = tools.collect($a["args"]); }
+    catch (Exception $e) { eecho("zfmt: " . $e->getMessage()); return 2; }
+    $changed = 0;
+    $errors = 0;
+    $single = count($files) === 1 && !$a["opts"]["write"] && !$a["opts"]["check"] && !$a["opts"]["diff"];
+    foreach ($files as $f) {
+        $src = $f === "-" ? tools.readStdin() : File.read($f);
+        try { $out = fmt.format($src, $width); }
+        catch (Exception $e) { eecho($f . ": " . $e->getMessage()); $errors++; continue; }
+        $same = $out === replace($src, "\r\n", "\n");
+        if ($single) { necho($out); continue; }
+        if ($same) { continue; }
+        $changed++;
+        if ($a["opts"]["diff"]) { showDiff($f, $src, $out); }
+        if ($a["opts"]["write"]) { File.write($f, $out); }
+        if (!$a["opts"]["quiet"] && !$a["opts"]["diff"]) { echo ($a["opts"]["write"] ? "sformatowano " : "do sformatowania: ") . $f; }
+    }
+    if ($single) { return $errors > 0 ? 1 : 0; }
+    if (!$a["opts"]["quiet"]) { echo count($files) . " plików, " . $changed . " " . ($a["opts"]["write"] ? "zmienionych" : "wymaga formatowania"); }
+    if ($errors > 0) { return 1; }
+    return ($a["opts"]["check"] && $changed > 0) ? 1 : 0;
+}
+
+System.exit(main());
