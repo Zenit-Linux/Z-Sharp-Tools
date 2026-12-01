@@ -1,0 +1,170 @@
+import Workspace.tools;
+import Std.Args;
+import Std.Os;
+import Std.Sh;
+
+##
+ * ztest — runner testów Z#.
+ * Rodzaje testów (wykrywane automatycznie w podanych katalogach/plikach, domyślnie `tests`):
+ *   golden     X.zsharp / X.zsharp z obok leżącym X.out (oczekiwany stdout), opcjonalnie X.rc (kod wyjścia, domyślnie 0)
+ *              i X.in (stdin); porównywany jest tylko stdout
+ *   jednostkowy  *_test.zsharp(harp) lub test_*.zsharp(harp) bez .out — przechodzi, gdy kod wyjścia = 0 (patrz Std.Test)
+ * Backendy (--backend): zzc | zsc | zsi | js | php | auto (pierwszy dostępny z zzc, zsc, zsi).
+ *   ztest                      uruchom wszystko z ./tests
+ *   ztest -b zsc -f regex      tylko testy z "regex" w ścieżce, backendem LLVM
+ *   ztest --watch              ponawiaj po każdej zmianie w testach/src/lib/stdlib (--max-runs N kończy po N seriach)
+ *   ztest --update tests/std   zapisz bieżący stdout/kod jako nowe wzorce (.out/.rc)
+ * Kod wyjścia: 0 — wszystkie przeszły, 1 — są błędy, 2 — użycie.
+##
+
+func spec() {
+    return [
+        "name" => "ztest", "version" => "0.2.0", "summary" => "Runner testów Z#.", "positional" => "[ŚCIEŻKA...]",
+        "options" => [
+            ["long" => "backend", "short" => "b", "value" => "NAZWA", "default" => "auto", "help" => "zzc|zsc|zsi|js|php|auto"],
+            ["long" => "filter", "short" => "f", "value" => "TEKST", "help" => "tylko ścieżki zawierające tekst"],
+            ["long" => "timeout", "short" => "t", "value" => "S", "default" => 60, "type" => "int", "help" => "limit czasu jednego testu (s)"],
+            ["long" => "update", "short" => "u", "flag" => true, "help" => "zapisz bieżące wyniki jako wzorce (.out/.rc)"],
+            ["long" => "verbose", "short" => "v", "flag" => true, "help" => "pokaż różnice dla nieudanych testów"],
+            ["long" => "list", "short" => "l", "flag" => true, "help" => "tylko wypisz wykryte testy"],
+            ["long" => "watch", "short" => "w", "flag" => true, "help" => "uruchamiaj ponownie po zmianie plików (polling)"],
+            ["long" => "interval", "value" => "MS", "default" => 500, "type" => "int", "help" => "okres sprawdzania w trybie watch (ms)"],
+            ["long" => "max-runs", "value" => "N", "default" => 0, "type" => "int", "help" => "w trybie watch: zakończ po N uruchomieniach (0 = bez limitu)"]
+        ]
+    ];
+}
+
+func pickBackend($want) {
+    if ($want !== "auto") { return $want; }
+    foreach (["zzc", "zsc", "zsi"] as $b) { if (Os.which($b) !== null) { return $b; } }
+    throw new Exception("nie znaleziono żadnego backendu (zzc, zsc, zsi) w PATH");
+}
+
+func command($backend, $file) {
+    if ($backend === "zzc" || $backend === "zsc") { return [$backend, ["run", $file]]; }
+    if ($backend === "zsi") { return ["zsi", [$file]]; }
+    if ($backend === "js" || $backend === "php") { return ["zst", ["--to", $backend, $file, "--run"]]; }
+    throw new Exception("nieznany backend: " . $backend);
+}
+
+func stemOf($p) {
+    $i = strlen($p) - 1;
+    while ($i > 0 && substr($p, $i, 1) !== ".") { $i--; }
+    return substr($p, 0, $i);
+}
+
+func baseOf($p) {
+    $i = strlen($p) - 1;
+    while ($i >= 0 && substr($p, $i, 1) !== "/") { $i--; }
+    return substr($p, $i + 1);
+}
+
+func isUnitName($p) {
+    $b = stemOf(baseOf($p) . ".x");
+    return ends_with($b, "_test") || starts_with($b, "test_");
+}
+
+func execute($backend, $file, $stdinFile, $timeout) {
+    $c = command($backend, $file);
+    $args = [strval($timeout), $c[0]];
+    foreach ($c[1] as $x) { $args[] = $x; }
+    if ($stdinFile !== null) {
+        $line = "timeout " . Sh.cmdline($args[0], array_slice($args, 1)) . " < " . Sh.quote($stdinFile);
+        return Sh.sh($line);
+    }
+    return Sh.run("timeout", $args);
+}
+
+func showDiff($want, $got) {
+    $d = Os.mkdtemp("ztest-");
+    Os.writeFile($d . "/oczekiwane", $want);
+    Os.writeFile($d . "/otrzymane", $got);
+    $r = Sh.run("diff", ["-u", $d . "/oczekiwane", $d . "/otrzymane"]);
+    Os.removeAll($d);
+    $lines = split($r["stdout"], "\n");
+    $shown = count($lines) > 40 ? array_slice($lines, 0, 40) : $lines;
+    foreach ($shown as $l) { echo "      " . $l; }
+}
+
+func runTests($a, $roots) {
+    try {
+        $files = tools.collect($roots);
+        $backend = pickBackend($a["opts"]["backend"]);
+    } catch (Exception $e) { eecho("ztest: " . $e->getMessage()); return 2; }
+    $filter = $a["opts"]["filter"];
+    $tests = [];
+    foreach ($files as $f) {
+        if ($filter !== null && !contains($f, $filter)) { continue; }
+        $stem = stemOf($f);
+        if (File.exists($stem . ".out")) { $tests[] = ["file" => $f, "kind" => "golden", "stem" => $stem]; }
+        else if (isUnitName($f)) { $tests[] = ["file" => $f, "kind" => "unit", "stem" => $stem]; }
+    }
+    if ($a["opts"]["list"]) {
+        foreach ($tests as $t) { echo $t["kind"] . "  " . $t["file"]; }
+        return 0;
+    }
+    if (count($tests) === 0) { eecho("ztest: brak testów w: " . join($roots, ", ")); return 2; }
+    $pass = 0;
+    $fail = 0;
+    $updated = 0;
+    $failed = [];
+    $t0 = System.monotonic();
+    foreach ($tests as $t) {
+        $stem = $t["stem"];
+        $inFile = File.exists($stem . ".in") ? $stem . ".in" : null;
+        $r = execute($backend, $t["file"], $inFile, $a["opts"]["timeout"]);
+        if ($a["opts"]["update"] && $t["kind"] === "golden") {
+            File.write($stem . ".out", $r["stdout"]);
+            if ($r["status"] !== 0 || File.exists($stem . ".rc")) { File.write($stem . ".rc", $r["status"] . "\n"); }
+            $updated++;
+            echo Sh.color("cyan", "  upd   ") . $t["file"];
+            continue;
+        }
+        $ok = true;
+        $why = "";
+        if ($t["kind"] === "golden") {
+            $wantRc = File.exists($stem . ".rc") ? intval(trim(File.read($stem . ".rc"))) : 0;
+            $want = File.read($stem . ".out");
+            if ($r["stdout"] !== $want) { $ok = false; $why = "inny stdout"; }
+            if ($r["status"] !== $wantRc) { $ok = false; $why = ($why === "" ? "" : $why . ", ") . "kod wyjścia " . $r["status"] . " (oczekiwano " . $wantRc . ")"; }
+        } else if ($r["status"] !== 0) {
+            $ok = false;
+            $why = $r["status"] === 124 ? "przekroczono limit czasu" : "kod wyjścia " . $r["status"];
+        }
+        if ($ok) { $pass++; echo Sh.color("green", "  ok    ") . $t["file"]; }
+        else {
+            $fail++;
+            $failed[] = $t["file"];
+            echo Sh.color("red", "  BŁĄD  ") . $t["file"] . " — " . $why;
+            if ($a["opts"]["verbose"]) {
+                if ($t["kind"] === "golden") { showDiff(File.read($stem . ".out"), $r["stdout"]); }
+                else { foreach (split(trim($r["stdout"] . "\n" . $r["stderr"]), "\n") as $l) { echo "      " . $l; } }
+            }
+        }
+    }
+    $secs = (System.monotonic() - $t0) / 1000000000;
+    if ($a["opts"]["update"]) { echo "ztest: zaktualizowano " . $updated . " wzorców"; return 0; }
+    echo "ztest [" . $backend . "]: " . $pass . " ok, " . $fail . " błędów (" . count($tests) . " testów, " . intval($secs) . " s)";
+    return $fail === 0 ? 0 : 1;
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho("ztest: " . $e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    if ($a["version"]) { echo "ztest 0.2.0"; return 0; }
+    $roots = count($a["args"]) === 0 ? ["tests"] : $a["args"];
+    if (!$a["opts"]["watch"]) { return runTests($a, $roots); }
+    $paths = $roots;
+    foreach (["src", "lib", "stdlib"] as $d) { if (Directory.exists($d)) { $paths[] = $d; } }
+    echo "ztest: tryb watch (" . join($paths, ", ") . ") — Ctrl+C kończy";
+    $last = 0;
+    $runs = Sh.watch($paths, function ($ch) {
+        if (count($ch) > 0) { echo "\nztest: zmiana: " . join($ch, ", "); }
+        runTests($a, $roots);
+        return true;
+    }, intval($a["opts"]["interval"]), intval($a["opts"]["max-runs"]));
+    return 0;
+}
+
+System.exit(main());
