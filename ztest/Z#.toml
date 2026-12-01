@@ -1,0 +1,10 @@
+[package]
+name = "ztest"
+version = "0.1.0"
+kind = "bin"
+entry = "src/main.zsharp"
+description = "Runner testów Z# (golden .out/.rc i testy jednostkowe Std.Test)"
+license = "Apache-2.0"
+
+[dependencies]
+Z-Sharp = { git = "https://github.com/Zenit-Linux/Z-Sharp", path = "Z-Sharp" }
