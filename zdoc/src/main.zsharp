@@ -1,0 +1,74 @@
+import Workspace.doc;
+import Workspace.tools;
+import Std.Args;
+import Std.Os;
+import Std.Sh;
+
+##
+ * zdoc — dokumentacja Markdown z komentarzy blokowych przed deklaracjami (rdzeń: Workspace.doc).
+ *   zdoc stdlib                       wypisz dokumentację wszystkich modułów na stdout
+ *   zdoc -o docs/API.md src           jeden plik zbiorczy
+ *   zdoc --split docs/api src         osobny plik .md na każdy plik źródłowy (+ index.md)
+ * Komentarz musi stać bezpośrednio przed `func`, `class`, `trait`, `interface` lub `const`. Pierwszy komentarz po `namespace`/`import`
+ * opisuje moduł. Składowe `private` są pomijane.
+##
+
+func spec() {
+    return [
+        "name" => "zdoc", "version" => "0.1.0", "summary" => "Generator dokumentacji Z#.", "positional" => "ŚCIEŻKA...",
+        "options" => [
+            ["long" => "out", "short" => "o", "value" => "PLIK", "help" => "plik wynikowy (domyślnie stdout)"],
+            ["long" => "split", "value" => "KATALOG", "help" => "osobny plik .md na plik źródłowy"],
+            ["long" => "title", "short" => "t", "value" => "TEKST", "help" => "tytuł dokumentu zbiorczego"]
+        ]
+    ];
+}
+
+func baseName($p) {
+    $i = strlen($p) - 1;
+    while ($i >= 0 && substr($p, $i, 1) !== "/") { $i--; }
+    return substr($p, $i + 1);
+}
+
+func stem($p) {
+    $b = baseName($p);
+    $i = strlen($b) - 1;
+    while ($i > 0 && substr($b, $i, 1) !== ".") { $i--; }
+    return $i > 0 ? substr($b, 0, $i) : $b;
+}
+
+func main() {
+    try { $a = Args.parse(spec()); }
+    catch (Exception $e) { eecho("zdoc: " . $e->getMessage()); eecho(Args.usage(spec())); return 2; }
+    if ($a["help"]) { echo Args.usage(spec()); return 0; }
+    if ($a["version"]) { echo "zdoc 0.1.0"; return 0; }
+    if (count($a["args"]) === 0) { eecho(Args.usage(spec())); return 2; }
+    try { $files = tools.collect($a["args"]); }
+    catch (Exception $e) { eecho("zdoc: " . $e->getMessage()); return 2; }
+    $split = $a["opts"]["split"];
+    if ($split !== null) { Directory.create($split); }
+    $combined = [];
+    $index = ["# Dokumentacja", ""];
+    $count = 0;
+    foreach ($files as $f) {
+        $info = doc.extract(File.read($f));
+        if (count($info["items"]) === 0 && $info["intro"] === "") { continue; }
+        $count++;
+        $md = doc.markdown($info, "", $f);
+        if ($split !== null) {
+            $name = stem($f) . ".md";
+            File.write($split . "/" . $name, $md);
+            $index[] = "- [" . ($info["module"] !== null ? $info["module"] : $f) . "](" . $name . ")";
+        } else {
+            $combined[] = $md;
+        }
+    }
+    if ($split !== null) { File.write($split . "/index.md", join($index, "\n") . "\n"); echo "zdoc: " . $count . " plików => " . $split; return 0; }
+    $title = $a["opts"]["title"];
+    $text = ($title !== null ? "# " . $title . "\n\n" : "") . join($combined, "\n---\n\n");
+    if ($a["opts"]["out"] !== null) { File.write($a["opts"]["out"], $text); echo "zdoc: " . $count . " plików => " . $a["opts"]["out"]; }
+    else { necho($text); }
+    return 0;
+}
+
+System.exit(main());
