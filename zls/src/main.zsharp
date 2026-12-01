@@ -1,0 +1,266 @@
+import Workspace.lint;
+import Workspace.fmt;
+import Workspace.doc;
+import Workspace.embedded;
+import Std.Json;
+import Std.Os;
+
+##
+ * zls — serwer języka (Language Server Protocol 3.17, stdio) dla Z#. Obsługuje:
+ *   diagnostyka (zlint, publikowana przy otwarciu/zmianie/zapisie), formatowanie dokumentu (zfmt), symbole dokumentu,
+ *   hover (sygnatura i dokumentacja deklaracji z tego pliku), przejdź do definicji (w tym pliku),
+ *   uzupełnianie (słowa kluczowe, deklaracje pliku, zmienne $…, moduły Std.*).
+ * Wymaga System.stdinRead (backend natywny: zsc/zzc). Synchronizacja dokumentów: pełny tekst (TextDocumentSyncKind.Full).
+ * Uruchomienie z edytora: polecenie `zls` bez argumentów. `zls --version`.
+##
+
+class Io {
+    public $buf = "";
+    public $eof = false;
+
+    function fill() {
+        $c = System.stdinRead(65536);
+        if ($c === "") { $this->eof = true; return false; }
+        $this->buf = $this->buf . $c;
+        return true;
+    }
+
+    # następna wiadomość JSON-RPC albo null przy końcu strumienia
+    function read() {
+        while (true) {
+            $h = index_of($this->buf, "\r\n\r\n");
+            if ($h >= 0) {
+                $len = $this->contentLength(substr($this->buf, 0, $h));
+                $start = $h + 4;
+                while (strlen($this->buf) < $start + $len) { if (!$this->fill()) { return null; } }
+                $body = substr($this->buf, $start, $len);
+                $this->buf = substr($this->buf, $start + $len);
+                return Json.decode($body);
+            }
+            if (!$this->fill()) { return null; }
+        }
+    }
+
+    function contentLength($head) {
+        foreach (split($head, "\r\n") as $l) {
+            $i = index_of(lower($l), "content-length:");
+            if ($i === 0) { return intval(trim(substr($l, 15))); }
+        }
+        return 0;
+    }
+}
+
+func send($msg) {
+    $msg["jsonrpc"] = "2.0";
+    $body = Json.encode($msg);
+    necho("Content-Length: " . strlen($body) . "\r\n\r\n" . $body);
+}
+
+func reply($id, $result) { send(["id" => $id, "result" => $result]); }
+func replyError($id, $code, $text) { send(["id" => $id, "error" => ["code" => $code, "message" => $text]]); }
+func notify($method, $params) { send(["method" => $method, "params" => $params]); }
+
+func keywords() {
+    return ["func", "function", "class", "trait", "interface", "abstract", "extends", "implements", "use", "namespace", "import",
+        "if", "else", "while", "for", "foreach", "as", "return", "break", "continue", "try", "catch", "finally", "throw", "new", "echo",
+        "public", "private", "protected", "static", "const", "match", "fn", "true", "false", "null", "extern"];
+}
+
+func severityOf($s) { return $s === "error" ? 1 : ($s === "warning" ? 2 : 3); }
+
+func publish($uri, $text) {
+    $ds = [];
+    foreach (lint.check($text) as $d) {
+        $l = $d["line"] - 1;
+        $c = $d["col"] - 1;
+        if ($l < 0) { $l = 0; }
+        if ($c < 0) { $c = 0; }
+        $ds[] = ["range" => ["start" => ["line" => $l, "character" => $c], "end" => ["line" => $l, "character" => $c + 1]],
+                 "severity" => severityOf($d["severity"]), "code" => $d["code"], "source" => "zlint", "message" => $d["msg"]];
+    }
+    notify("textDocument/publishDiagnostics", ["uri" => $uri, "diagnostics" => $ds]);
+}
+
+func lineAt($text, $n) {
+    $ls = split($text, "\n");
+    return $n >= 0 && $n < count($ls) ? $ls[$n] : "";
+}
+
+func isWordChar($c) { return $c !== "" && (is_alnum($c) || $c === "_" || $c === "$"); }
+
+# słowo pod kursorem (znaki alfanumeryczne, _ i $)
+func wordAt($text, $line, $col) {
+    $l = lineAt($text, $line);
+    $n = strlen($l);
+    if ($col > $n) { $col = $n; }
+    $s = $col;
+    while ($s > 0 && isWordChar(substr($l, $s - 1, 1))) { $s--; }
+    $e = $col;
+    while ($e < $n && isWordChar(substr($l, $e, 1))) { $e++; }
+    return substr($l, $s, $e - $s);
+}
+
+func flatItems($info) {
+    $out = [];
+    foreach ($info["items"] as $it) {
+        $out[] = $it;
+        foreach ($it["members"] as $m) { $out[] = $m; }
+    }
+    return $out;
+}
+
+func symbolKind($kind) {
+    if ($kind === "func") { return 12; }
+    if ($kind === "class" || $kind === "trait") { return 5; }
+    if ($kind === "interface") { return 11; }
+    return 14;
+}
+
+func symbols($text) {
+    $out = [];
+    $info = doc.extract($text);
+    foreach ($info["items"] as $it) {
+        $l = $it["line"] - 1;
+        $r = ["start" => ["line" => $l, "character" => 0], "end" => ["line" => $l, "character" => 1]];
+        $kids = [];
+        foreach ($it["members"] as $m) {
+            $ml = $m["line"] - 1;
+            $mr = ["start" => ["line" => $ml, "character" => 0], "end" => ["line" => $ml, "character" => 1]];
+            $kids[] = ["name" => $m["name"], "kind" => $m["kind"] === "func" ? 6 : 14, "range" => $mr, "selectionRange" => $mr];
+        }
+        $s = ["name" => $it["name"], "kind" => symbolKind($it["kind"]), "range" => $r, "selectionRange" => $r];
+        if (count($kids) > 0) { $s["children"] = $kids; }
+        $out[] = $s;
+    }
+    return $out;
+}
+
+func varsIn($text) {
+    $seen = [];
+    $n = strlen($text);
+    for ($i = 0; $i < $n; $i++) {
+        if (substr($text, $i, 1) === "$") {
+            $j = $i + 1;
+            while ($j < $n && (is_alnum(substr($text, $j, 1)) || substr($text, $j, 1) === "_")) { $j++; }
+            if ($j > $i + 1) { $seen[substr($text, $i, $j - $i)] = true; }
+            $i = $j - 1;
+        }
+    }
+    $names = [];
+    foreach ($seen as $k => $v) { $names[] = $k; }
+    return $names;
+}
+
+func completions($text) {
+    $out = [];
+    foreach (keywords() as $k) { $out[] = ["label" => $k, "kind" => 14]; }
+    foreach (flatItems(doc.extract($text)) as $it) {
+        $out[] = ["label" => $it["name"], "kind" => $it["kind"] === "func" ? 3 : 7, "detail" => $it["sig"], "documentation" => $it["doc"]];
+    }
+    foreach (varsIn($text) as $v) { $out[] = ["label" => $v, "kind" => 6]; }
+    foreach (embedded.std_names() as $m) {
+        $cap = upper(substr($m, 0, 1)) . substr($m, 1);
+        $out[] = ["label" => "Std." . $cap, "kind" => 9, "detail" => "import Std." . $cap . ";"];
+    }
+    return $out;
+}
+
+func handle($m, $docs) {
+    $method = $m["method"] ?? null;
+    $id = $m["id"] ?? null;
+    $p = $m["params"] ?? [];
+    if ($method === "initialize") {
+        reply($id, ["capabilities" => [
+            "textDocumentSync" => 1,
+            "documentFormattingProvider" => true,
+            "documentSymbolProvider" => true,
+            "hoverProvider" => true,
+            "definitionProvider" => true,
+            "completionProvider" => ["triggerCharacters" => ["$", ".", ">"]]
+        ], "serverInfo" => ["name" => "zls", "version" => "0.1.0"]]);
+        return $docs;
+    }
+    if ($method === "initialized" || $method === "$/cancelRequest" || $method === "workspace/didChangeConfiguration") { return $docs; }
+    if ($method === "shutdown") { reply($id, null); return $docs; }
+    if ($method === "exit") { System.exit(0); }
+    if ($method === "textDocument/didOpen") {
+        $uri = $p["textDocument"]["uri"];
+        $docs[$uri] = $p["textDocument"]["text"];
+        publish($uri, $docs[$uri]);
+        return $docs;
+    }
+    if ($method === "textDocument/didChange") {
+        $uri = $p["textDocument"]["uri"];
+        $ch = $p["contentChanges"];
+        if (count($ch) > 0) { $docs[$uri] = $ch[count($ch) - 1]["text"]; publish($uri, $docs[$uri]); }
+        return $docs;
+    }
+    if ($method === "textDocument/didSave") {
+        $uri = $p["textDocument"]["uri"];
+        if (has_key($docs, $uri)) { publish($uri, $docs[$uri]); }
+        return $docs;
+    }
+    if ($method === "textDocument/didClose") {
+        $uri = $p["textDocument"]["uri"];
+        if (has_key($docs, $uri)) { $docs = array_without($docs, $uri); }
+        notify("textDocument/publishDiagnostics", ["uri" => $uri, "diagnostics" => []]);
+        return $docs;
+    }
+    if ($id === null) { return $docs; }
+    $uri = isset_path($p) ? $p["textDocument"]["uri"] : null;
+    $text = ($uri !== null && has_key($docs, $uri)) ? $docs[$uri] : null;
+    if ($method === "textDocument/formatting") {
+        if ($text === null) { reply($id, []); return $docs; }
+        $out = fmt.format($text);
+        if ($out === replace($text, "\r\n", "\n")) { reply($id, []); return $docs; }
+        $lines = count(split($text, "\n"));
+        reply($id, [["range" => ["start" => ["line" => 0, "character" => 0], "end" => ["line" => $lines, "character" => 0]], "newText" => $out]]);
+        return $docs;
+    }
+    if ($method === "textDocument/documentSymbol") { reply($id, $text === null ? [] : symbols($text)); return $docs; }
+    if ($method === "textDocument/completion") { reply($id, $text === null ? [] : completions($text)); return $docs; }
+    if ($method === "textDocument/hover" || $method === "textDocument/definition") {
+        if ($text === null) { reply($id, null); return $docs; }
+        $w = wordAt($text, $p["position"]["line"], $p["position"]["character"]);
+        $hit = null;
+        foreach (flatItems(doc.extract($text)) as $it) { if ($it["name"] === $w) { $hit = $it; break; } }
+        if ($hit === null) { reply($id, null); return $docs; }
+        if ($method === "textDocument/definition") {
+            $l = $hit["line"] - 1;
+            reply($id, ["uri" => $uri, "range" => ["start" => ["line" => $l, "character" => 0], "end" => ["line" => $l, "character" => 1]]]);
+        } else {
+            $md = "```zsharp\n" . $hit["sig"] . "\n```" . ($hit["doc"] !== "" ? "\n\n" . $hit["doc"] : "");
+            reply($id, ["contents" => ["kind" => "markdown", "value" => $md]]);
+        }
+        return $docs;
+    }
+    replyError($id, -32601, "metoda nieobsługiwana: " . $method);
+    return $docs;
+}
+
+func isset_path($p) { return is_array($p) && has_key($p, "textDocument") && is_array($p["textDocument"]) && has_key($p["textDocument"], "uri"); }
+
+func array_without($a, $key) {
+    $o = [];
+    foreach ($a as $k => $v) { if ($k !== $key) { $o[$k] = $v; } }
+    return $o;
+}
+
+func main() {
+    foreach (Os.args() as $x) {
+        if ($x === "--version") { echo "zls 0.1.0"; return 0; }
+        if ($x === "--help" || $x === "-h") { echo "zls — serwer języka Z# (LSP przez stdio). Uruchamiany przez edytor; bez argumentów."; return 0; }
+    }
+    $io = new Io();
+    $docs = [];
+    while (true) {
+        $m = $io->read();
+        if ($m === null) { return 0; }
+        try { $docs = handle($m, $docs); }
+        catch (Exception $e) {
+            if (($m["id"] ?? null) !== null) { replyError($m["id"], -32603, "błąd wewnętrzny: " . $e->getMessage()); }
+        }
+    }
+}
+
+System.exit(main());
