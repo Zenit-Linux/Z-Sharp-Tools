@@ -19,7 +19,7 @@ import Std.Sh;
 
 func spec() {
     return [
-        "name" => "ztest", "version" => "0.2.0", "summary" => "Runner testów Z#.", "positional" => "[ŚCIEŻKA...]",
+        "name" => "ztest", "version" => "0.0.1", "summary" => "Runner testów Z#.", "positional" => "[ŚCIEŻKA...]",
         "options" => [
             ["long" => "backend", "short" => "b", "value" => "NAZWA", "default" => "auto", "help" => "zzc|zsc|zsi|js|php|auto"],
             ["long" => "filter", "short" => "f", "value" => "TEKST", "help" => "tylko ścieżki zawierające tekst"],
@@ -152,7 +152,7 @@ func main() {
     try { $a = Args.parse(spec()); }
     catch (Exception $e) { eecho("ztest: " . $e->getMessage()); eecho(Args.usage(spec())); return 2; }
     if ($a["help"]) { echo Args.usage(spec()); return 0; }
-    if ($a["version"]) { echo "ztest 0.2.0"; return 0; }
+    if ($a["version"]) { echo "ztest 0.0.1"; return 0; }
     $roots = count($a["args"]) === 0 ? ["tests"] : $a["args"];
     if (!$a["opts"]["watch"]) { return runTests($a, $roots); }
     $paths = $roots;
