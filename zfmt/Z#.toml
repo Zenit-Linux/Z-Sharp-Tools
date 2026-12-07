@@ -1,6 +1,7 @@
 [package]
 name = "zfmt"
-version = "0.1.0"
+version = "0.0.1"
+edition = "0.2"
 kind = "bin"
 entry = "src/main.zsharp"
 description = "Formatter kodu Z#"
