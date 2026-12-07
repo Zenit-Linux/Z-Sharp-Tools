@@ -1,1 +1,14 @@
+[package]
+name = "Z-Sharp-Tools"
+version = "0.0.1"
+edition = "0.2"
+kind = "lib"
+description = "Narzędzia deweloperskie Z#: formatter, linter, runner testów, serwer języka, generator dokumentacji"
+license = "Apache-2.0"
 
+[workspace.members]
+zfmt  = "zfmt/src/main.zsharp"
+zlint = "zlint/src/main.zsharp"
+ztest = "ztest/src/main.zsharp"
+zls   = "zls/src/main.zsharp"
+zdoc  = "zdoc/src/main.zsharp"
