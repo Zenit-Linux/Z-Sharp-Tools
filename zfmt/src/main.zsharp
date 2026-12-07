@@ -15,7 +15,7 @@ import Std.Sh;
 
 func spec() {
     return [
-        "name" => "zfmt", "version" => "0.1.0", "summary" => "Formatter kodu Z#.", "positional" => "ŚCIEŻKA...",
+        "name" => "zfmt", "version" => "0.0.1", "summary" => "Formatter kodu Z#.", "positional" => "ŚCIEŻKA...",
         "options" => [
             ["long" => "write", "short" => "w", "flag" => true, "help" => "zapisz sformatowane pliki"],
             ["long" => "check", "short" => "c", "flag" => true, "help" => "tylko sprawdź (kod 1, gdy są różnice)"],
@@ -41,7 +41,7 @@ func main() {
     try { $a = Args.parse(spec()); }
     catch (Exception $e) { eecho("zfmt: " . $e->getMessage()); eecho(Args.usage(spec())); return 2; }
     if ($a["help"]) { echo Args.usage(spec()); return 0; }
-    if ($a["version"]) { echo "zfmt 0.1.0"; return 0; }
+    if ($a["version"]) { echo "zfmt 0.0.1"; return 0; }
     if (count($a["args"]) === 0) { eecho(Args.usage(spec())); return 2; }
     $width = $a["opts"]["indent"];
     try { $files = tools.collect($a["args"]); }
